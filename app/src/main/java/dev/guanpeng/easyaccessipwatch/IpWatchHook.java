@@ -4,15 +4,19 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.Color;
+import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.FrameLayout;
+import android.view.WindowManager;
+import android.app.Instrumentation;
 import android.widget.LinearLayout;
+import android.widget.FrameLayout;
 import android.widget.TextView;
 
 import org.json.JSONArray;
@@ -20,8 +24,10 @@ import org.json.JSONObject;
 
 import java.lang.ref.WeakReference;
 import java.text.SimpleDateFormat;
+import java.util.ArrayList;
 import java.util.Date;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -41,14 +47,31 @@ public class IpWatchHook implements IXposedHookLoadPackage {
     private static final int MAX_HISTORY = 20;
     private static final Object OVERLAY_TAG = new Object();
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
-    private static final Map<String, String> observed = new HashMap<>();
+    private static final Map<String, Observation> observed = new HashMap<>();
     private static WeakReference<Activity> activeActivity = new WeakReference<>(null);
     private static WeakReference<LinearLayout> activePanel = new WeakReference<>(null);
+    private static WeakReference<WindowManager> activeManager = new WeakReference<>(null);
     private static boolean rendering;
+    private static Class<?> qtAccessibility;
+    private static boolean qtAccessibilityActive;
+    private static int pollGeneration;
+    private static String qtStatus = "尚未扫描 Qt 页面";
+
+    private static final class Observation {
+        final String ip;
+        final long when;
+
+        Observation(String ip, long when) {
+            this.ip = ip;
+            this.when = when;
+        }
+    }
 
     @Override public void handleLoadPackage(XC_LoadPackage.LoadPackageParam load) {
-        if (!load.packageName.equals(load.processName) ||
-                load.packageName.equals("dev.guanpeng.easyaccessipwatch")) return;
+        if (load.packageName.equals("dev.guanpeng.easyaccessipwatch")) return;
+        XposedBridge.log("EasyAccess IP Watch: injected into " + load.packageName);
+        qtAccessibility = XposedHelpers.findClassIfExists(
+                "org.qtproject.qt5.android.accessibility.QtNativeAccessibility", load.classLoader);
         XposedBridge.hookAllMethods(TextView.class, "setText", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 if (rendering) return;
@@ -62,17 +85,101 @@ public class IpWatchHook implements IXposedHookLoadPackage {
         });
         XposedHelpers.findAndHookMethod(Activity.class, "onResume", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
+                scheduleResume((Activity) param.thisObject);
+            }
+        });
+        XposedHelpers.findAndHookMethod(Instrumentation.class, "callActivityOnResume", Activity.class,
+                new XC_MethodHook() {
+                    @Override protected void afterHookedMethod(MethodHookParam param) {
+                        scheduleResume((Activity) param.args[0]);
+                    }
+                });
+        XposedHelpers.findAndHookMethod(Activity.class, "onPause", new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
                 Activity activity = (Activity) param.thisObject;
                 MAIN.post(() -> {
-                    try {
-                        showPanel(activity);
-                        scan(activity.findViewById(android.R.id.content));
-                    } catch (Throwable error) {
-                        XposedBridge.log("EasyAccess IP Watch: resume: " + error);
+                    if (activeActivity.get() == activity) {
+                        pollGeneration++;
+                        removePanel();
                     }
                 });
             }
         });
+    }
+
+    private static void scheduleResume(Activity activity) {
+        MAIN.post(() -> {
+            try {
+                if (activity.isFinishing()) return;
+                boolean alreadyActive = activeActivity.get() == activity && activePanel.get() != null;
+                showPanel(activity);
+                scan(activity.findViewById(android.R.id.content));
+                renderHistory(activity);
+                if (!alreadyActive) {
+                    int generation = ++pollGeneration;
+                    pollQt(activity, generation);
+                }
+            } catch (Throwable error) {
+                XposedBridge.log("EasyAccess IP Watch: resume: " + error);
+            }
+        });
+    }
+
+    private static void pollQt(Activity activity, int generation) {
+        if (generation != pollGeneration || activeActivity.get() != activity) return;
+        try {
+            scanQt(activity);
+        } catch (Throwable error) {
+            qtStatus = "Qt 页面读取失败：" + error.getClass().getSimpleName();
+            XposedBridge.log("EasyAccess IP Watch: Qt scan: " + error);
+        }
+        renderHistory(activity);
+        MAIN.postDelayed(() -> pollQt(activity, generation), 2000);
+    }
+
+    private static void scanQt(Activity activity) {
+        if (qtAccessibility == null) {
+            qtStatus = "未找到 Qt 页面接口";
+            return;
+        }
+        if (!qtAccessibilityActive) {
+            XposedHelpers.callStaticMethod(qtAccessibility, "setActive", true);
+            qtAccessibilityActive = true;
+        }
+        int[] roots = (int[]) XposedHelpers.callStaticMethod(
+                qtAccessibility, "childIdListForAccessibleObject", -1);
+        if (roots == null) {
+            qtStatus = "Qt 页面暂未就绪";
+            return;
+        }
+        HashSet<Integer> visited = new HashSet<>();
+        for (int id : roots) scanQtNode(activity, id, visited, 0);
+        qtStatus = "已扫描 Qt 页面节点 " + visited.size() + " 个";
+    }
+
+    private static void scanQtNode(Activity activity, int id, HashSet<Integer> visited, int depth) {
+        if (depth > 20 || visited.size() >= 500 || !visited.add(id)) return;
+        try {
+            String description = (String) XposedHelpers.callStaticMethod(
+                    qtAccessibility, "descriptionForAccessibleObject", id);
+            String ip = firstIp(description);
+            AccessibilityNodeInfo node = AccessibilityNodeInfo.obtain();
+            try {
+                Object populated = XposedHelpers.callStaticMethod(qtAccessibility, "populateNode", id, node);
+                if (Boolean.TRUE.equals(populated)) {
+                    if (ip == null) ip = firstIp(node.getText());
+                    if (ip == null) ip = firstIp(node.getContentDescription());
+                }
+            } finally {
+                node.recycle();
+            }
+            observeValue(activity, "qt:" + id, ip);
+        } catch (Throwable error) {
+            XposedBridge.log("EasyAccess IP Watch: Qt node " + id + ": " + error);
+        }
+        int[] children = (int[]) XposedHelpers.callStaticMethod(
+                qtAccessibility, "childIdListForAccessibleObject", id);
+        if (children != null) for (int child : children) scanQtNode(activity, child, visited, depth + 1);
     }
 
     private static void scan(View view) {
@@ -91,15 +198,21 @@ public class IpWatchHook implements IXposedHookLoadPackage {
         if (activity == null) return;
         String slot = slotOf(view, activity);
         if (slot == null) return;
-        String previous = observed.put(slot, ip);
-        if (previous != null && !previous.equals(ip)) {
-            long when = System.currentTimeMillis();
-            appendHistory(activity, when, previous, ip);
-            MAIN.post(() -> {
-                Activity current = activeActivity.get();
-                if (current != null && !current.isFinishing()) renderHistory(current);
-            });
-        }
+        observeValue(activity, slot, ip);
+    }
+
+    private static void observeValue(Activity activity, String slot, String ip) {
+        if (ip == null) return;
+        Observation previous = observed.get(slot);
+        if (previous != null && previous.ip.equals(ip)) return;
+        long when = System.currentTimeMillis();
+        observed.put(slot, new Observation(ip, when));
+        XposedBridge.log("EasyAccess IP Watch: " + slot + " = " + ip);
+        if (previous != null) appendHistory(activity, when, previous.ip, ip);
+        MAIN.post(() -> {
+            Activity current = activeActivity.get();
+            if (current != null && !current.isFinishing()) renderHistory(current);
+        });
     }
 
     private static String firstIp(CharSequence text) {
@@ -153,34 +266,62 @@ public class IpWatchHook implements IXposedHookLoadPackage {
     }
 
     private static void showPanel(Activity activity) {
-        FrameLayout content = activity.findViewById(android.R.id.content);
-        if (content == null) return;
-        LinearLayout panel = null;
-        for (int i = 0; i < content.getChildCount(); i++) {
-            View child = content.getChildAt(i);
-            if (child.getTag() == OVERLAY_TAG && child instanceof LinearLayout) {
-                panel = (LinearLayout) child;
-                break;
-            }
+        if (activeActivity.get() == activity && activePanel.get() != null) return;
+        removePanel();
+        View decor = activity.getWindow().getDecorView();
+        if (decor.getWindowToken() == null) {
+            MAIN.postDelayed(() -> scheduleResume(activity), 100);
+            return;
         }
-        if (panel == null) {
-            panel = new LinearLayout(activity);
-            panel.setTag(OVERLAY_TAG);
-            panel.setOrientation(LinearLayout.VERTICAL);
-            panel.setPadding(dp(activity, 12), dp(activity, 7), dp(activity, 12), dp(activity, 7));
-            GradientDrawable background = new GradientDrawable();
-            background.setColor(0xEEFFFFFF);
-            background.setCornerRadius(dp(activity, 8));
-            panel.setBackground(background);
-            panel.setElevation(dp(activity, 6));
-            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+        LinearLayout panel = new LinearLayout(activity);
+        panel.setTag(OVERLAY_TAG);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(activity, 12), dp(activity, 7), dp(activity, 12), dp(activity, 7));
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(0xEEFFFFFF);
+        background.setCornerRadius(dp(activity, 8));
+        panel.setBackground(background);
+        panel.setElevation(dp(activity, 6));
+        WindowManager.LayoutParams params = new WindowManager.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_PANEL,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE |
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                PixelFormat.TRANSLUCENT);
+        params.token = decor.getWindowToken();
+        params.gravity = Gravity.TOP;
+        params.y = dp(activity, 4);
+        WindowManager manager = (WindowManager) activity.getSystemService(Context.WINDOW_SERVICE);
+        try {
+            manager.addView(panel, params);
+        } catch (Throwable error) {
+            XposedBridge.log("EasyAccess IP Watch: panel window fallback: " + error);
+            FrameLayout content = activity.findViewById(android.R.id.content);
+            if (content == null) return;
+            FrameLayout.LayoutParams fallback = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP);
-            params.setMargins(dp(activity, 8), dp(activity, 6), dp(activity, 8), 0);
-            content.addView(panel, params);
+            fallback.setMargins(dp(activity, 8), dp(activity, 4), dp(activity, 8), 0);
+            content.addView(panel, fallback);
+            manager = null;
         }
         activeActivity = new WeakReference<>(activity);
         activePanel = new WeakReference<>(panel);
+        activeManager = new WeakReference<>(manager);
         renderHistory(activity);
+    }
+
+    private static void removePanel() {
+        LinearLayout panel = activePanel.get();
+        WindowManager manager = activeManager.get();
+        if (panel != null && manager != null) {
+            try { manager.removeViewImmediate(panel); }
+            catch (Throwable error) { XposedBridge.log("EasyAccess IP Watch: remove panel: " + error); }
+        } else if (panel != null && panel.getParent() instanceof ViewGroup) {
+            ((ViewGroup) panel.getParent()).removeView(panel);
+        }
+        activeActivity = new WeakReference<>(null);
+        activePanel = new WeakReference<>(null);
+        activeManager = new WeakReference<>(null);
     }
 
     private static int dp(Context context, int value) {
@@ -218,16 +359,26 @@ public class IpWatchHook implements IXposedHookLoadPackage {
         try {
             panel.removeAllViews();
             TextView heading = new TextView(activity);
-            heading.setText("IP 变化记录");
+            heading.setText("IP 监听已启动");
             heading.setTextColor(Color.BLACK);
             heading.setTextSize(14);
             heading.setTypeface(null, Typeface.BOLD);
             panel.addView(heading);
+            SimpleDateFormat format = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault());
+            ArrayList<Observation> latest = new ArrayList<>(observed.values());
+            latest.sort((a, b) -> Long.compare(b.when, a.when));
+            HashSet<String> shown = new HashSet<>();
+            int shownCount = 0;
+            for (Observation item : latest) {
+                if (!shown.add(item.ip)) continue;
+                addLine(panel, activity, "捕获 " + format.format(new Date(item.when)) + "  " + item.ip);
+                if (++shownCount == 3) break;
+            }
+            if (shownCount == 0) addLine(panel, activity, "尚未发现 IPv4；" + qtStatus);
             JSONArray history = readHistory(activity);
             if (history.length() == 0) {
-                addLine(panel, activity, "正在监听页面中的 IPv4 地址…");
+                addLine(panel, activity, "暂无 IP 变化记录");
             } else {
-                SimpleDateFormat format = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault());
                 for (int i = 0; i < Math.min(4, history.length()); i++) {
                     JSONObject item = history.optJSONObject(i);
                     if (item == null) continue;
