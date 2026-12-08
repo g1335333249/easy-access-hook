@@ -11,7 +11,6 @@ import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Bundle;
-import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -53,11 +52,7 @@ public class IpWatchHook implements IXposedHookLoadPackage {
     private static WeakReference<LinearLayout> activePanel = new WeakReference<>(null);
     private static WeakReference<WindowManager> activeManager = new WeakReference<>(null);
     private static boolean rendering;
-    private static Class<?> qtAccessibility;
-    private static ClassLoader packageClassLoader;
-    private static boolean qtAccessibilityActive;
-    private static int pollGeneration;
-    private static String qtStatus = "尚未扫描 Qt 页面";
+    private static String qtStatus = "Qt 原生扫描已停用";
 
     private static void postOnMain(Runnable action) {
         Looper mainLooper = Looper.getMainLooper();
@@ -82,7 +77,6 @@ public class IpWatchHook implements IXposedHookLoadPackage {
     @Override public void handleLoadPackage(XC_LoadPackage.LoadPackageParam load) {
         if (load.packageName.equals("dev.guanpeng.easyaccessipwatch")) return;
         XposedBridge.log("EasyAccess IP Watch: injected into " + load.packageName);
-        packageClassLoader = load.classLoader;
         XposedHelpers.findAndHookMethod(Application.class, "attach", Context.class, new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 Application application = (Application) param.thisObject;
@@ -130,7 +124,6 @@ public class IpWatchHook implements IXposedHookLoadPackage {
     private static void pauseActivity(Activity activity) {
         postOnMain(() -> {
             if (activeActivity.get() == activity) {
-                pollGeneration++;
                 removePanel();
             }
         });
@@ -141,100 +134,13 @@ public class IpWatchHook implements IXposedHookLoadPackage {
             try {
                 if (activity.isFinishing()) return;
                 XposedBridge.log("EasyAccess IP Watch: activity resumed " + activity.getClass().getName());
-                boolean alreadyActive = activeActivity.get() == activity && activePanel.get() != null;
                 showPanel(activity);
                 scan(activity.findViewById(android.R.id.content));
                 renderHistory(activity);
-                if (!alreadyActive) {
-                    int generation = ++pollGeneration;
-                    pollQt(activity, generation);
-                }
             } catch (Throwable error) {
                 XposedBridge.log("EasyAccess IP Watch: resume: " + error);
             }
         });
-    }
-
-    private static void pollQt(Activity activity, int generation) {
-        if (generation != pollGeneration || activeActivity.get() != activity) return;
-        try {
-            scanQt(activity);
-        } catch (Throwable error) {
-            qtStatus = "Qt 页面读取失败：" + error.getClass().getSimpleName();
-            XposedBridge.log("EasyAccess IP Watch: Qt scan: " + error);
-        }
-        renderHistory(activity);
-        postDelayedOnMain(() -> pollQt(activity, generation), 2000);
-    }
-
-    private static void scanQt(Activity activity) {
-        if (qtAccessibility == null) qtAccessibility = resolveQtAccessibility(activity);
-        if (qtAccessibility == null) {
-            qtStatus = "未找到 Qt 接口（" + activity.getClass().getSimpleName() + "）";
-            return;
-        }
-        if (!qtAccessibilityActive) {
-            XposedHelpers.callStaticMethod(qtAccessibility, "setActive", true);
-            qtAccessibilityActive = true;
-        }
-        int[] roots = (int[]) XposedHelpers.callStaticMethod(
-                qtAccessibility, "childIdListForAccessibleObject", -1);
-        if (roots == null) {
-            qtStatus = "Qt 页面暂未就绪";
-            return;
-        }
-        HashSet<Integer> visited = new HashSet<>();
-        for (int id : roots) scanQtNode(activity, id, visited, 0);
-        qtStatus = "已扫描 Qt 页面节点 " + visited.size() + " 个";
-    }
-
-    private static Class<?> resolveQtAccessibility(Activity activity) {
-        String[] names = {
-                "org.qtproject.qt5.android.accessibility.QtNativeAccessibility",
-                "org.qtproject.qt.android.accessibility.QtNativeAccessibility"
-        };
-        ClassLoader[] loaders = {
-                activity.getClass().getClassLoader(),
-                activity.getClassLoader(),
-                Thread.currentThread().getContextClassLoader(),
-                packageClassLoader
-        };
-        for (ClassLoader loader : loaders) {
-            if (loader == null) continue;
-            for (String name : names) {
-                Class<?> found = XposedHelpers.findClassIfExists(name, loader);
-                if (found != null) {
-                    XposedBridge.log("EasyAccess IP Watch: found " + name + " via " + loader);
-                    return found;
-                }
-            }
-        }
-        return null;
-    }
-
-    private static void scanQtNode(Activity activity, int id, HashSet<Integer> visited, int depth) {
-        if (depth > 20 || visited.size() >= 500 || !visited.add(id)) return;
-        try {
-            String description = (String) XposedHelpers.callStaticMethod(
-                    qtAccessibility, "descriptionForAccessibleObject", id);
-            String ip = firstIp(description);
-            AccessibilityNodeInfo node = AccessibilityNodeInfo.obtain();
-            try {
-                Object populated = XposedHelpers.callStaticMethod(qtAccessibility, "populateNode", id, node);
-                if (Boolean.TRUE.equals(populated)) {
-                    if (ip == null) ip = firstIp(node.getText());
-                    if (ip == null) ip = firstIp(node.getContentDescription());
-                }
-            } finally {
-                node.recycle();
-            }
-            observeValue(activity, "qt:" + id, ip);
-        } catch (Throwable error) {
-            XposedBridge.log("EasyAccess IP Watch: Qt node " + id + ": " + error);
-        }
-        int[] children = (int[]) XposedHelpers.callStaticMethod(
-                qtAccessibility, "childIdListForAccessibleObject", id);
-        if (children != null) for (int child : children) scanQtNode(activity, child, visited, depth + 1);
     }
 
     private static void scan(View view) {
