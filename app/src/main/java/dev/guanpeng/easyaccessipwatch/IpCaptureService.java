@@ -61,6 +61,15 @@ public class IpCaptureService extends AccessibilityService {
             handler.postDelayed(this, INTERVAL_MS);
         }
     };
+    private final Runnable foregroundCheck = new Runnable() {
+        @Override public void run() {
+            AccessibilityNodeInfo root = getRootInActiveWindow();
+            CharSequence pkg = root == null ? null : root.getPackageName();
+            if (pkg != null && TARGET.contentEquals(pkg)) setActive(true);
+            else if (pkg != null && !getPackageName().contentEquals(pkg)) setActive(false);
+            handler.postDelayed(this, 1500);
+        }
+    };
 
     @Override protected void onServiceConnected() {
         super.onServiceConnected();
@@ -69,20 +78,28 @@ public class IpCaptureService extends AccessibilityService {
         } else {
             status = "截图识别需要 Android 11 或更新版本";
         }
+        handler.removeCallbacks(foregroundCheck);
+        handler.post(foregroundCheck);
     }
 
     @Override public void onAccessibilityEvent(AccessibilityEvent event) {
         if (event == null) return;
         CharSequence pkg = event.getPackageName();
+        if (pkg != null && getPackageName().contentEquals(pkg)) return;
         int type = event.getEventType();
         if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
                 type == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
             // A system dialog can report its own package while EasyAccess is still visible.
             AccessibilityNodeInfo root = getRootInActiveWindow();
             CharSequence rootPkg = root == null ? null : root.getPackageName();
-            boolean target = TARGET.contentEquals(pkg) || TARGET.contentEquals(rootPkg);
-            setActive(target);
-        } else if (TARGET.contentEquals(pkg)) {
+            if ((pkg != null && TARGET.contentEquals(pkg)) ||
+                    (rootPkg != null && TARGET.contentEquals(rootPkg))) {
+                setActive(true);
+            } else if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+                    (rootPkg != null && !getPackageName().contentEquals(rootPkg))) {
+                setActive(false);
+            }
+        } else if (pkg != null && TARGET.contentEquals(pkg)) {
             setActive(true);
         }
     }

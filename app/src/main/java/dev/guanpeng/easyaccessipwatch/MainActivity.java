@@ -15,7 +15,7 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(24, 32, 24, 24);
         TextView title = new TextView(this);
-        title.setText("EasyAccess IP Watch 0.5.0");
+        title.setText("EasyAccess IP Watch 0.5.1");
         title.setTextSize(24);
         root.addView(title);
         TextView help = new TextView(this);
