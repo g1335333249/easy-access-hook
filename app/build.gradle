@@ -10,11 +10,12 @@ android {
         applicationId 'dev.guanpeng.easyaccessipwatch'
         minSdk 26
         targetSdk 28
-        versionCode 6
-        versionName '0.3.3'
+        versionCode 7
+        versionName '0.4.0'
     }
 }
 
 dependencies {
     compileOnly 'de.robv.android.xposed:api:82'
+    implementation 'com.google.mlkit:text-recognition:16.0.1'
 }
