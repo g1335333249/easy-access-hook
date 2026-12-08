@@ -15,13 +15,13 @@ public class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setPadding(24, 32, 24, 24);
         TextView title = new TextView(this);
-        title.setText("EasyAccess IP Watch 0.4.0");
+        title.setText("EasyAccess IP Watch 0.5.0");
         title.setTextSize(24);
         root.addView(title);
         TextView help = new TextView(this);
         help.setText("1. 点击下方按钮，在系统设置中启用 EasyAccess IP Watch 辅助功能服务。\n" +
                 "2. 打开 EasyAccess2，进入显示 IP 的设备列表。\n" +
-                "3. 顶部面板会显示识别状态、当前 IP 和变化时间。首次识别需连续读取两次，约需 5 秒。\n\n" +
+                "3. 顶部面板会分别显示每台设备的 IP 和变化时间。首次识别需连续读取两次，约需 5 秒。\n\n" +
                 "仅在 EasyAccess2 前台读取屏幕；识别结果保存在本机。Android 11 及以上可用。");
         help.setTextSize(16);
         help.setPadding(0, 24, 0, 24);

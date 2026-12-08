@@ -35,6 +35,8 @@ import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.HashSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -50,9 +52,7 @@ public class IpCaptureService extends AccessibilityService {
     private LinearLayout panel;
     private boolean active;
     private boolean busy;
-    private String currentIp;
-    private String pendingIp;
-    private int pendingCount;
+    private final List<DeviceSlot> slots = new ArrayList<>();
     private String status = "等待识别屏幕上的 IP";
     private final Runnable poll = new Runnable() {
         @Override public void run() {
@@ -92,7 +92,7 @@ public class IpCaptureService extends AccessibilityService {
         active = value;
         handler.removeCallbacks(poll);
         if (active) {
-            currentIp = getSharedPreferences(PREFS, MODE_PRIVATE).getString("current", null);
+            loadSlots();
             showPanel();
             render();
             handler.postDelayed(poll, 350);
@@ -170,28 +170,97 @@ public class IpCaptureService extends AccessibilityService {
         candidates.sort((a, b) -> Integer.compare(a.top, b.top));
         if (candidates.isEmpty()) {
             status = "截图成功；尚未识别到 IPv4";
-            pendingIp = null;
-            pendingCount = 0;
+            for (DeviceSlot slot : slots) slot.clearPending();
             return;
         }
-        String ip = candidates.get(0).ip;
         status = "截图识别正常";
-        if (ip.equals(currentIp)) {
-            pendingIp = null;
-            pendingCount = 0;
+        Set<DeviceSlot> matched = new HashSet<>();
+        // Existing addresses are the strongest identity signal, even after a row moves.
+        for (Candidate candidate : candidates) {
+            DeviceSlot slot = nearestSlot(candidate, matched, true, Integer.MAX_VALUE);
+            if (slot != null) assign(candidate, slot, matched);
+        }
+        // A new address is a change only when it stays near an existing device row.
+        int maxRowMovement = dp(40);
+        for (Candidate candidate : candidates) {
+            if (candidate.slot != null) continue;
+            DeviceSlot slot = nearestSlot(candidate, matched, false, maxRowMovement);
+            if (slot == null) {
+                slot = new DeviceSlot(nextSlotId(), candidate.top);
+                slots.add(slot);
+            }
+            assign(candidate, slot, matched);
+        }
+        for (DeviceSlot slot : slots) {
+            if (!matched.contains(slot)) slot.clearPending();
+        }
+        saveSlots();
+    }
+
+    private DeviceSlot nearestSlot(Candidate candidate, Set<DeviceSlot> matched,
+                                   boolean sameIp, int maxDistance) {
+        DeviceSlot best = null;
+        int bestDistance = Integer.MAX_VALUE;
+        for (DeviceSlot slot : slots) {
+            if (matched.contains(slot)) continue;
+            if (sameIp && !candidate.ip.equals(slot.ip)) continue;
+            int distance = Math.abs(candidate.top - slot.top);
+            if (distance <= maxDistance && distance < bestDistance) {
+                best = slot;
+                bestDistance = distance;
+            }
+        }
+        return best;
+    }
+
+    private void assign(Candidate candidate, DeviceSlot slot, Set<DeviceSlot> matched) {
+        candidate.slot = slot;
+        matched.add(slot);
+        slot.top = candidate.top;
+        if (candidate.ip.equals(slot.ip)) {
+            slot.clearPending();
             return;
         }
-        if (ip.equals(pendingIp)) pendingCount++;
-        else { pendingIp = ip; pendingCount = 1; }
-        // Two consecutive readings protect the history from a single OCR mistake.
-        if (pendingCount < 2) return;
-        long now = System.currentTimeMillis();
-        String previous = currentIp;
-        currentIp = ip;
-        pendingIp = null;
-        pendingCount = 0;
-        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("current", ip).apply();
-        if (previous != null) appendHistory(now, previous, ip);
+        if (candidate.ip.equals(slot.pendingIp)) slot.pendingCount++;
+        else { slot.pendingIp = candidate.ip; slot.pendingCount = 1; }
+        // Require two consecutive screenshots before changing one device's address.
+        if (slot.pendingCount < 2) return;
+        String previous = slot.ip;
+        slot.ip = candidate.ip;
+        slot.clearPending();
+        if (previous != null) appendHistory(System.currentTimeMillis(), slot.id, previous, slot.ip);
+    }
+
+    private int nextSlotId() {
+        int next = 1;
+        for (DeviceSlot slot : slots) next = Math.max(next, slot.id + 1);
+        return next;
+    }
+
+    private void loadSlots() {
+        slots.clear();
+        try {
+            JSONArray saved = new JSONArray(getSharedPreferences(PREFS, MODE_PRIVATE)
+                    .getString("device_slots_v2", "[]"));
+            for (int i = 0; i < saved.length(); i++) {
+                JSONObject entry = saved.getJSONObject(i);
+                DeviceSlot slot = new DeviceSlot(entry.getInt("id"), entry.getInt("top"));
+                slot.ip = entry.optString("ip", null);
+                slots.add(slot);
+            }
+        } catch (Exception ignored) { slots.clear(); }
+    }
+
+    private void saveSlots() {
+        try {
+            JSONArray saved = new JSONArray();
+            for (DeviceSlot slot : slots) {
+                saved.put(new JSONObject().put("id", slot.id).put("top", slot.top)
+                        .put("ip", slot.ip));
+            }
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .putString("device_slots_v2", saved.toString()).apply();
+        } catch (Exception ignored) { }
     }
 
     private static String firstIp(String value) {
@@ -210,22 +279,34 @@ public class IpCaptureService extends AccessibilityService {
     private static final class Candidate {
         final String ip;
         final int top;
+        DeviceSlot slot;
         Candidate(String ip, int top) { this.ip = ip; this.top = top; }
     }
 
-    private void appendHistory(long time, String before, String after) {
+    private static final class DeviceSlot {
+        final int id;
+        int top;
+        String ip;
+        String pendingIp;
+        int pendingCount;
+        DeviceSlot(int id, int top) { this.id = id; this.top = top; }
+        void clearPending() { pendingIp = null; pendingCount = 0; }
+    }
+
+    private void appendHistory(long time, int deviceId, String before, String after) {
         try {
             JSONArray old = history();
             JSONArray updated = new JSONArray();
-            updated.put(new JSONObject().put("time", time).put("before", before).put("after", after));
+            updated.put(new JSONObject().put("time", time).put("device", deviceId)
+                    .put("before", before).put("after", after));
             for (int i = 0; i < Math.min(19, old.length()); i++) updated.put(old.getJSONObject(i));
-            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("history", updated.toString()).apply();
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("history_v2", updated.toString()).apply();
         } catch (Exception ignored) { }
     }
 
     private JSONArray history() {
         try {
-            return new JSONArray(getSharedPreferences(PREFS, MODE_PRIVATE).getString("history", "[]"));
+            return new JSONArray(getSharedPreferences(PREFS, MODE_PRIVATE).getString("history_v2", "[]"));
         } catch (Exception ignored) { return new JSONArray(); }
     }
 
@@ -262,14 +343,21 @@ public class IpCaptureService extends AccessibilityService {
         if (panel == null) return;
         panel.removeAllViews();
         line("IP 监听：" + status, true);
-        line(currentIp == null ? "当前 IP：等待首次识别" : "当前 IP：" + currentIp, false);
+        if (slots.isEmpty()) line("等待首次识别设备 IP", false);
+        List<DeviceSlot> visible = new ArrayList<>(slots);
+        visible.sort((a, b) -> Integer.compare(a.id, b.id));
+        for (DeviceSlot slot : visible) {
+            line("设备 " + slot.id + "：" +
+                    (slot.ip == null ? "等待首次识别" : slot.ip), false);
+        }
         JSONArray history = history();
         if (history.length() == 0) line("暂无 IP 变化记录", false);
         SimpleDateFormat format = new SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault());
         for (int i = 0; i < Math.min(3, history.length()); i++) {
             try {
                 JSONObject entry = history.getJSONObject(i);
-                line(format.format(new Date(entry.getLong("time"))) + "  " +
+                line(format.format(new Date(entry.getLong("time"))) + " 设备 " +
+                        entry.getInt("device") + "：" +
                         entry.getString("before") + " → " + entry.getString("after"), false);
             } catch (Exception ignored) { }
         }
